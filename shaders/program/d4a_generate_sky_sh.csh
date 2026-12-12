@@ -23,7 +23,7 @@ layout(local_size_x = 256) in;
 
 const ivec3 workGroups = ivec3(1, 1, 1);
 
-layout(rgba16f) writeonly uniform image2D colorimg4;
+layout(rgba16f) uniform image2D colorimg4;
 
 uniform sampler2D colortex4;
 
@@ -76,6 +76,8 @@ uniform float time_noon;
 uniform float time_sunset;
 uniform float time_midnight;
 
+uniform bool world_age_changed;
+
 #include "/include/lighting/colors/light_color.glsl"
 #include "/include/sky/projection.glsl"
 #include "/include/utility/random.glsl"
@@ -94,7 +96,7 @@ void main() {
 
     float skylight_boost = get_skylight_boost();
 
-    vec3 direction = uniform_hemisphere_sample(vec3(0.0, 1.0, 0.0), r2(int(i)));
+    vec3 direction = uniform_hemisphere_sample(vec3(0.0, 1.0, 0.0), r2(int(i) + int(sample_count) * (frameCounter % 16)));
     vec3 radiance
         = texture(colortex4, project_sky(direction)).rgb * skylight_boost;
 
@@ -179,10 +181,14 @@ void main() {
 
     // Save SH coeff in colorimg4
 
+    float alpha = world_age_changed ? 1.0 : 0.05;
+
     if (i == 0u) {
         for (uint band = 0u; band < 9u; ++band) {
             vec3 sh_coeff = shared_memory[0][band];
-            imageStore(colorimg4, ivec2(191, 2 + band), vec4(sh_coeff, 0.0));
+            vec3 sh_coeff_prev = imageLoad(colorimg4, ivec2(191, 2 + band)).rgb;
+
+            imageStore(colorimg4, ivec2(191, 2 + band), vec4(mix(sh_coeff_prev, sh_coeff, alpha), 0.0));
         }
 
         // Store irradiance facing up for forward lighting
@@ -194,9 +200,9 @@ void main() {
             sh.f3[band] = shared_memory[0][band + 6u];
         }
 
-        vec3 irradiance_up
-            = sh_evaluate_irradiance(sh, vec3(0.0, 1.0, 0.0), 1.0);
+        vec3 irradiance_up = sh_evaluate_irradiance(sh, vec3(0.0, 1.0, 0.0), 1.0);
+        vec3 irradiance_up_prev = imageLoad(colorimg4, ivec2(191, 2 + 9)).rgb;
 
-        imageStore(colorimg4, ivec2(191, 2 + 9), vec4(irradiance_up, 0.0));
+        imageStore(colorimg4, ivec2(191, 2 + 9), vec4(mix(irradiance_up_prev, irradiance_up, alpha), 0.0));
     }
 }
