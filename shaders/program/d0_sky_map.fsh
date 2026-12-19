@@ -42,6 +42,8 @@ flat in OverworldFogParameters fog_params;
 //   Uniforms
 // ------------
 
+uniform sampler2D colortex4;
+
 uniform sampler3D colortex6; // 3D bubbly worley noise
 #define SAMPLER_WORLEY_BUBBLY colortex6
 uniform sampler3D colortex7; // 3D swirley worley noise
@@ -136,15 +138,19 @@ void main() {
     ivec2 texel = ivec2(gl_FragCoord.xy);
 
     if (texel.x == sky_map_res.x) { // Store lighting colors
-        sky_map = vec3(0.0);
-        switch (texel.y) {
-            case 0:
-                sky_map = light_color;
-                break;
+        if (texel.y > 1 && texel.y <= 11) {
+        	sky_map = texelFetch(colortex4, texel, 0).rgb;
+        } else {
+            sky_map = vec3(0.0);
+            switch (texel.y) {
+                case 0:
+                    sky_map = light_color;
+                    break;
 
-            case 1:
-                sky_map = ambient_color;
-                break;
+                case 1:
+                    sky_map = ambient_color;
+                    break;
+            }
         }
     } else { // Draw sky map
         vec3 ray_dir = unproject_sky(uv);
