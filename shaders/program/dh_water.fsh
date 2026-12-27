@@ -194,11 +194,25 @@ void main() {
         return;
     }
 
+    vec4 base_color = tint;
+#ifdef DISTANT_HORIZONS_TEXTURES
+    if (dh_hasTexture()) {
+        vec4 tile = dh_sampleTexture();
+        base_color.rgb = mix(
+            tint.rgb, clamp01(tint.rgb * tile.rgb * 2.0), tile.a
+        );
+        if (tint.a < 254.5 / 255.0) {
+            base_color.a = tile.a;
+        }
+    }
+#endif
+
     // Encode gbuffer data
 
-    gbuffer_data.x = pack_unorm_2x8(tint.rg);
-    gbuffer_data.y
-        = pack_unorm_2x8(tint.b, clamp01(((is_water == 1) ? rcp(255.0) : 0.0)));
+    gbuffer_data.x = pack_unorm_2x8(base_color.rg);
+    gbuffer_data.y = pack_unorm_2x8(
+        base_color.b, clamp01(((is_water == 1) ? rcp(255.0) : 0.0))
+    );
     gbuffer_data.z = pack_unorm_2x8(encode_unit_vector(normal));
     gbuffer_data.w = pack_unorm_2x8(dither_8bit(light_levels, 0.5));
 
@@ -239,7 +253,7 @@ void main() {
     // Get material and normal
 
     Material material;
-    fragment_color = tint;
+    fragment_color = base_color;
 
     vec2 adjusted_light_levels = light_levels;
     material = material_from(
