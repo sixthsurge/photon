@@ -11,12 +11,7 @@
 #include "/include/utility/random.glsl"
 #include "/include/utility/space_conversion.glsl"
 
-vec2 air_fog_density(vec3 world_pos) {
-    const vec2 mul = -rcp(air_fog_falloff_half_life);
-    const vec2 add = -mul * air_fog_falloff_start;
-
-    vec2 density = exp2(min(world_pos.y * mul + add, 0.0));
-
+vec2 modulate_air_fog_density(vec3 world_pos, vec2 density) {
     // fade away below sea level
     density *= linear_step(air_fog_volume_bottom, SEA_LEVEL, world_pos.y);
 
@@ -46,13 +41,6 @@ mat2x3 raymarch_air_fog(
     float norm = inversesqrt(length_sq);
     float ray_length = length_sq * norm;
     world_dir *= norm;
-
-    vec3 shadow_start_pos
-        = transform(shadowModelView, world_start_pos - cameraPosition);
-    shadow_start_pos = project_ortho(shadowProjection, shadow_start_pos);
-
-    vec3 shadow_dir = mat3(shadowModelView) * world_dir;
-    shadow_dir = diagonal(shadowProjection).xyz * shadow_dir;
 
     float distance_to_lower_plane
         = (air_fog_volume_bottom - eyeAltitude) / world_dir.y;
@@ -90,6 +78,16 @@ mat2x3 raymarch_air_fog(
 
     ray_length = sky ? distance_to_volume_end : ray_length;
     ray_length = clamp(ray_length - distance_to_volume_start, 0.0, fog_end);
+    if (ray_length <= 0.0) {
+        return mat2x3(vec3(0.0), vec3(1.0));
+    }
+
+    vec3 shadow_start_pos
+        = transform(shadowModelView, world_start_pos - cameraPosition);
+    shadow_start_pos = project_ortho(shadowProjection, shadow_start_pos);
+
+    vec3 shadow_dir = mat3(shadowModelView) * world_dir;
+    shadow_dir = diagonal(shadowProjection).xyz * shadow_dir;
 
     uint step_count = uint(
         float(air_fog_min_step_count) + air_fog_step_count_growth * ray_length
@@ -102,6 +100,17 @@ mat2x3 raymarch_air_fog(
     vec3 world_pos = world_start_pos
         + world_dir * (distance_to_volume_start + step_length * dither);
 
+    // The ray advances by a constant height increment, so each exponential
+    // density is a geometric sequence. Use the analytic form on extreme rays
+    // where the unclamped sequence could underflow or overflow.
+    const vec2 log_density_slope = -rcp(air_fog_falloff_half_life);
+    vec2 log_density_start = (world_pos.y - air_fog_falloff_start) * log_density_slope;
+    vec2 log_density_step = world_step.y * log_density_slope;
+    vec2 log_density_end = log_density_start + float(step_count) * log_density_step;
+    bool use_density_sequence = max_of(max(abs(log_density_start), abs(log_density_end))) < 60.0;
+    vec2 density_sequence = use_density_sequence ? exp2(log_density_start) : vec2(0.0);
+    vec2 density_step = use_density_sequence ? exp2(log_density_step) : vec2(1.0);
+
     vec3 shadow_step = shadow_dir * step_length;
     vec3 shadow_pos = shadow_start_pos
         + shadow_dir * (distance_to_volume_start + step_length * dither);
@@ -113,41 +122,41 @@ mat2x3 raymarch_air_fog(
 
     for (int i = 0; i < step_count;
          ++i, world_pos += world_step, shadow_pos += shadow_step) {
-        vec3 shadow_screen_pos = distort_shadow_space(shadow_pos) * 0.5 + 0.5;
+        vec2 height_density = use_density_sequence
+            ? min(density_sequence, vec2(1.0))
+            : exp2(min((world_pos.y - air_fog_falloff_start) * log_density_slope, vec2(0.0)));
+        density_sequence *= density_step;
+        vec2 density = modulate_air_fog_density(world_pos, height_density) * step_length;
+        if (density == vec2(0.0)) {
+            continue;
+        }
 
+        vec3 shadow = vec3(1.0);
 #if defined SHADOW && !defined PROGRAM_DEFERRED0
-        ivec2 shadow_texel = ivec2(
-            shadow_screen_pos.xy * shadowMapResolution * MC_SHADOW_QUALITY
-        );
+        vec3 shadow_screen_pos = distort_shadow_space(shadow_pos) * 0.5 + 0.5;
+        // Outside the shadow map the fog receives unshadowed light.
+        if (all(greaterThanEqual(shadow_screen_pos, vec3(0.0)))
+            && all(lessThan(shadow_screen_pos.xy, vec2(1.0)))
+            && shadow_screen_pos.z <= 1.0) {
+            ivec2 shadow_texel = ivec2(
+                shadow_screen_pos.xy * shadowMapResolution * MC_SHADOW_QUALITY
+            );
+            float depth1 = texelFetch(shadowtex1, shadow_texel, 0).x;
+            shadow = vec3(step(shadow_screen_pos.z, depth1));
 
-// Colored light shafts need the shadow color buffer
 #if defined AIR_FOG_COLORED_LIGHT_SHAFTS && defined SHADOW_COLOR
-        float depth0 = texelFetch(shadowtex0, shadow_texel, 0).x;
-        float depth1 = texelFetch(shadowtex1, shadow_texel, 0).x;
-        vec3 color
-            = clamp01(texelFetch(shadowcolor0, shadow_texel, 0).rgb * 4.0);
-        float color_weight
-            = step(depth0, shadow_screen_pos.z) * step(eps, max_of(color));
-
-        color = color * color_weight + (1.0 - color_weight);
-
-        vec3 shadow = step(shadow_screen_pos.z, depth1) * color;
-        shadow = (clamp01(shadow_screen_pos) == shadow_screen_pos)
-            ? shadow
-            : vec3(1.0);
-#else
-        float depth1 = texelFetch(shadowtex1, shadow_texel, 0).x;
-        float shadow = step(
-            float(clamp01(shadow_screen_pos) == shadow_screen_pos)
-                * shadow_screen_pos.z,
-            depth1
-        );
+            if (shadow.x > 0.0
+                && texelFetch(shadowtex0, shadow_texel, 0).x <= shadow_screen_pos.z) {
+                vec3 color = clamp01(
+                    texelFetch(shadowcolor0, shadow_texel, 0).rgb * 4.0
+                );
+                if (max_of(color) >= eps) {
+                    shadow = color;
+                }
+            }
 #endif
-#else
-#define shadow 1.0
+        }
 #endif
-
-        vec2 density = air_fog_density(world_pos) * step_length;
 
         vec3 step_optical_depth
             = fog_params.rayleigh_scattering_coeff * density.x

@@ -210,31 +210,32 @@ void main() {
     // -----------------------------------------
 
 #ifdef LOD_MOD_ACTIVE
-    // Check for LoD terrain
-    float depth_lod = texelFetch(lod_depth_tex_shading, dst_texel, 0).x;
-    bool is_lod = is_lod_terrain(depth, depth_lod);
-
-    float depth_linear
-        = screen_to_view_space_depth(gbufferProjectionInverse, depth);
-    float depth_linear_dh
-        = screen_to_view_space_depth(lod_projection_matrix_inverse, depth_lod);
-
-    combined_depth = is_lod
-        ? view_to_screen_space_depth(
-              combined_projection_matrix,
-              depth_linear_dh
-          )
-        : view_to_screen_space_depth(combined_projection_matrix, depth_linear);
-
-    if (depth >= 1.0 && !is_lod) {
-        // Sky
+    if (depth >= 1.0) {
+        float depth_lod = texelFetch(lod_depth_tex_shading, dst_texel, 0).x;
         combined_depth = 1.0;
+        if (depth_lod < 1.0) {
+            float depth_linear = screen_to_view_space_depth(
+                lod_projection_matrix_inverse,
+                depth_lod
+            );
+            combined_depth = view_to_screen_space_depth(
+                combined_projection_matrix,
+                depth_linear
+            );
+        }
     } else if (is_hand) {
         // 0 signals hand
         combined_depth = 0.0;
+    } else {
+        float depth_linear = screen_to_view_space_depth(
+            gbufferProjectionInverse,
+            depth
+        );
+        combined_depth = view_to_screen_space_depth(
+            combined_projection_matrix,
+            depth_linear
+        );
     }
-#else
-    const bool is_lod = false;
 #endif
 
     // --------------------
@@ -288,39 +289,43 @@ void main() {
 #define previous_uv_clamped previous_uv
 #endif
 
-    vec4 history = max0(catmull_rom_filter_fast(
-        colortex11,
-        previous_uv_clamped * taau_render_scale,
-        0.5
-    ));
+    bool disocclusion = world_age_changed || clamp01(previous_uv) != previous_uv;
+    if (!disocclusion) {
+        float history_depth
+            = 1.0 - max_of(textureGather(colortex14, previous_uv_clamped, 0));
+        disocclusion = history_depth == 0.0; // Signals hand
+        if (!disocclusion && history_depth < 1.0) {
+            vec3 terrain_pos = screen_to_view_space(
+                combined_projection_matrix_inverse,
+                vec3(previous_uv, history_depth),
+                true
+            );
+            disocclusion = length_squared(terrain_pos) < sqr(closest_distance);
+        }
+    }
+
+    vec4 history;
+    if (!disocclusion) {
+        history = max0(catmull_rom_filter_fast(
+            colortex11,
+            previous_uv_clamped * taau_render_scale,
+            0.5
+        ));
+        disocclusion = any(isnan(history));
+    }
+
+    if (disocclusion) {
+        clouds_history = max0(current);
+        clouds_data = vec3(
+            apparent_distance,
+            min(1.0, CLOUDS_ACCUMULATION_LIMIT),
+            ambient_scattering
+        );
+        return;
+    }
+
     vec3 history_data
         = texture(colortex12, previous_uv_clamped * taau_render_scale).xyz;
-
-    // Depth at the previous position
-    float history_depth
-        = 1.0 - max_of(textureGather(colortex14, previous_uv_clamped, 0));
-
-    // Get distance to terrain in the previous frame
-    float distance_to_terrain_squared = length_squared(screen_to_view_space(
-        combined_projection_matrix_inverse,
-        vec3(previous_uv, history_depth),
-        true
-    ));
-
-    // Work out whether the history should be invalidated
-    bool disocclusion = clamp01(previous_uv) != previous_uv;
-    disocclusion = disocclusion
-        || (history_depth < 1.0
-            && distance_to_terrain_squared < sqr(closest_distance));
-    disocclusion = disocclusion || history_depth == 0.0; // Signals hand
-    disocclusion = disocclusion || any(isnan(history));
-    disocclusion = disocclusion || world_age_changed;
-
-    // Replace history if a disocclusion was detected
-    if (disocclusion) {
-        history = current;
-        history.z = ambient_scattering;
-    }
 
     // Perform neighbourhood clamping when moving quickly relative to the clouds
     float velocity = rcp(sqr(frameTime))
@@ -360,20 +365,18 @@ void main() {
 
     // Get previous pixel age and apparent distance
     float apparent_distance_history = history_data.x;
-    apparent_distance_history
-        = disocclusion ? apparent_distance : apparent_distance_history;
 
     // Checkerboard upscaling
     ivec2 offset_0 = dst_texel % CLOUDS_TEMPORAL_UPSCALING;
     ivec2 offset_1
         = clouds_checkerboard_offsets[frameCounter % checkerboard_area];
-    if (offset_0 != offset_1 && !disocclusion) {
+    if (offset_0 != offset_1) {
         current = history;
         apparent_distance = min(apparent_distance, apparent_distance_history);
         ambient_scattering = history_data.z;
     }
 
-    float pixel_age = max0(history_data.y) * float(!disocclusion);
+    float pixel_age = max0(history_data.y);
     float history_weight = 1.0 - rcp(max(pixel_age - checkerboard_area, 1.0));
 
 #ifndef TAAU

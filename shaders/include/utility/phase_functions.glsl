@@ -18,8 +18,8 @@ vec3 rayleigh_phase(float nu) {
 float henyey_greenstein_phase(float nu, float g) {
     float gg = g * g;
 
-    return (isotropic_phase - isotropic_phase * gg)
-        / pow1d5(1.0 + gg - 2.0 * g * nu);
+    float inv_root = inversesqrt(1.0 + gg - 2.0 * g * nu);
+    return (isotropic_phase - isotropic_phase * gg) * cube(inv_root);
 }
 
 float cornette_shanks_phase(float nu, float g) {

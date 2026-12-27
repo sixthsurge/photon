@@ -360,6 +360,10 @@ CloudsResult draw_altocumulus_clouds(
         distance_weight_sum += density;
     }
 
+    if (distance_weight_sum == 0.0) {
+        return CloudsResult(vec4(0.0), 1.0, 1e6);
+    }
+
     // Get main light color for this layer
     vec3 light_color
         = sunlight_color * atmosphere_transmittance(ray_origin, light_dir);
@@ -382,10 +386,8 @@ CloudsResult draw_altocumulus_clouds(
         clear_sky
     );
 
-    float apparent_distance = (distance_weight_sum == 0.0)
-        ? 1e6
-        : (distance_sum / distance_weight_sum)
-            + distance(air_viewer_pos, ray_origin);
+    float apparent_distance = distance_sum / distance_weight_sum
+        + distance(air_viewer_pos, ray_origin);
 
     return CloudsResult(
         vec4(clouds_scattering, scattering.y),

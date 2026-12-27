@@ -76,21 +76,29 @@ float clouds_cumulus_density(vec3 pos) {
 
     pos.xz += cameraPosition.xz * CLOUDS_SCALE + wind.xz;
 
-    // 3D worley noise for detail
+    // The second noise can only erode density further.
     float worley_0
         = texture(SAMPLER_WORLEY_BUBBLY, (pos + 0.2 * wind) * 0.0009).x;
+#else
+    const float worley_0 = 0.5;
+#endif
+
+    density -= clouds_params.l0_detail_weights.x * sqr(worley_0)
+        * dampen(clamp01(1.0 - density));
+
+    if (density <= 0.0) {
+        return 0.0;
+    }
+
+#if !defined PROGRAM_PREPARE
     float worley_1
         = texture(SAMPLER_WORLEY_SWIRLEY, (pos + 0.4 * wind) * 0.005).x;
 #else
-    const float worley_0 = 0.5;
     const float worley_1 = 0.5;
 #endif
 
     float detail_fade = 0.20 * smoothstep(0.85, 1.0, 1.0 - altitude_fraction)
         - 0.35 * smoothstep(0.05, 0.5, altitude_fraction) + 0.6;
-
-    density -= clouds_params.l0_detail_weights.x * sqr(worley_0)
-        * dampen(clamp01(1.0 - density));
     density -= clouds_params.l0_detail_weights.y * sqr(worley_1)
         * dampen(clamp01(1.0 - density)) * detail_fade;
 
@@ -168,12 +176,11 @@ vec2 clouds_cumulus_scattering(
         scattering.x += scatter_amount
             * exp(-extinct_amount * ground_optical_depth) * isotropic_phase
             * bounced_light;
-        scattering.x += scatter_amount
-            * exp(-extinct_amount * sky_optical_depth) * isotropic_phase
-            * clouds_params.l0_shadow
-            * 0.5; // fake bounced lighting from the layer above
-        scattering.y += scatter_amount
+        float sky_scattering = scatter_amount
             * exp(-extinct_amount * sky_optical_depth) * isotropic_phase;
+        // Fake bounced lighting from the layer above.
+        scattering.x += sky_scattering * clouds_params.l0_shadow * 0.5;
+        scattering.y += sky_scattering;
 
         scatter_amount *= scattering_falloff * powder_effect;
         extinct_amount *= 0.4;
@@ -307,6 +314,10 @@ CloudsResult draw_cumulus_clouds(
         );
 #endif
 
+        if (density <= 0.0) {
+            continue;
+        }
+
         float step_optical_depth
             = density * clouds_params.l0_extinction_coeff * step_length;
         float step_transmittance = exp(-step_optical_depth);
@@ -354,6 +365,10 @@ CloudsResult draw_cumulus_clouds(
         distance_weight_sum += density;
     }
 
+    if (distance_weight_sum == 0.0) {
+        return CloudsResult(vec4(0.0), 1.0, 1e6);
+    }
+
     // Get main light color for this layer
     vec3 light_color
         = sunlight_color * atmosphere_transmittance(ray_origin, light_dir);
@@ -375,10 +390,8 @@ CloudsResult draw_cumulus_clouds(
         clear_sky
     );
 
-    float apparent_distance = (distance_weight_sum == 0.0)
-        ? 1e6
-        : (distance_sum / distance_weight_sum)
-            + distance(air_viewer_pos, ray_origin);
+    float apparent_distance = distance_sum / distance_weight_sum
+        + distance(air_viewer_pos, ray_origin);
 
     return CloudsResult(
         vec4(clouds_scattering, scattering.y),
