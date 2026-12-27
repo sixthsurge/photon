@@ -9,7 +9,6 @@
 #include "/include/utility/dithering.glsl"
 #include "/include/utility/random.glsl"
 #include "/include/utility/rotation.glsl"
-#include "/include/utility/sampling.glsl"
 
 const ivec2[9] blur_kernel_offsets_3x3 = ivec2[9](
     ivec2(-1, -1),
@@ -26,6 +25,19 @@ const ivec2[9] blur_kernel_offsets_3x3 = ivec2[9](
 const int shadow_map_res = int(float(shadowMapResolution) * MC_SHADOW_QUALITY);
 const float shadow_map_pixel_size = rcp(float(shadow_map_res));
 
+// Rotate the Vogel spiral once per tap with a constant matrix. This keeps
+// the same tap positions without evaluating sine and cosine in the loops.
+const float shadow_spiral_angle = 2.4;
+const mat2 shadow_spiral_rotation = mat2(
+    cos(shadow_spiral_angle), sin(shadow_spiral_angle),
+    -sin(shadow_spiral_angle), cos(shadow_spiral_angle)
+);
+
+vec2 shadow_spiral_start(float dither, int step_count) {
+    float angle = dither * tau;
+    return vec2(cos(angle), sin(angle)) * inversesqrt(float(step_count));
+}
+
 vec2 blocker_search(vec3 scene_pos, float dither, bool has_sss) {
     int step_count = has_sss ? SSS_STEPS : 3;
 
@@ -40,8 +52,9 @@ vec2 blocker_search(vec3 scene_pos, float dither, bool has_sss) {
     float weight_sum = 0.0;
     float depth_sum_sss = 0.0;
 
-    for (int i = 0; i < step_count; ++i) {
-        vec2 offset = vogel_disc_sample(i, step_count, dither * tau) * radius;
+    vec2 spiral = shadow_spiral_start(dither, step_count) * radius;
+    for (int i = 0; i < step_count; ++i, spiral = shadow_spiral_rotation * spiral) {
+        vec2 offset = sqrt(float(i) + 0.5) * spiral;
         vec2 uv = shadow_clip_pos.xy + offset;
         uv /= get_distortion_factor(uv);
         uv = uv * 0.5 + 0.5;
@@ -65,9 +78,16 @@ vec3 shadow_basic(vec3 shadow_screen_pos) {
     float shadow = texture(shadowtex1, shadow_screen_pos);
 
 #ifdef SHADOW_COLOR
-    ivec2 texel = ivec2(shadow_screen_pos.xy * shadow_map_res);
+    if (shadow == 0.0) {
+        return vec3(0.0);
+    }
 
+    ivec2 texel = ivec2(shadow_screen_pos.xy * shadow_map_res);
     float depth = texelFetch(shadowtex0, texel, 0).x;
+    if (depth > shadow_screen_pos.z) {
+        return vec3(shadow);
+    }
+
     vec3 color = texelFetch(shadowcolor0, texel, 0).rgb * 4.0;
     float weight = step(depth, shadow_screen_pos.z);
 
@@ -112,57 +132,49 @@ vec3 shadow_pcf(
 
     float shadow = 0.0;
 
-    vec3 color_sum = vec3(0.0);
-    float weight_sum = 0.0;
+    vec2 first_spiral = shadow_spiral_start(dither, step_count) * filter_radius;
+    vec2 spiral = first_spiral;
 
-    // perform first 4 iterations and filter shadow color
-    for (int i = 0; i < 4; ++i) {
-        vec2 offset
-            = vogel_disc_sample(i, step_count, dither * tau) * filter_radius;
-
+    for (int i = 0; i < 4; ++i, spiral = shadow_spiral_rotation * spiral) {
+        vec2 offset = sqrt(float(i) + 0.5) * spiral;
         vec2 uv = shadow_clip_pos.xy + offset;
         uv /= get_distortion_factor(uv);
         uv = uv * 0.5 + 0.5;
 
         shadow += texture(shadowtex1, vec3(uv, shadow_screen_pos.z));
+    }
 
+    if (shadow < eps) {
+        return vec3(0.0);
+    }
+
+    vec3 color = vec3(1.0);
 #ifdef SHADOW_COLOR
-        // sample shadow color
-        uv = shadow_clip_pos_translucent.xy + offset;
+    // Fully opaque shadow pixels do not need the colored shadow filter.
+    vec2 color_spiral = first_spiral;
+    vec3 color_sum = vec3(0.0);
+    for (int i = 0; i < 4; ++i, color_spiral = shadow_spiral_rotation * color_spiral) {
+        vec2 offset = sqrt(float(i) + 0.5) * color_spiral;
+        vec2 uv = shadow_clip_pos_translucent.xy + offset;
         uv /= get_distortion_factor(uv);
         uv = uv * 0.5 + 0.5;
 
         ivec2 texel = ivec2(uv * shadow_map_res);
-
         float depth = texelFetch(shadowtex0, texel, 0).x;
-
-        vec3 color = texelFetch(shadowcolor0, texel, 0).rgb;
-        color = mix(
-            vec3(1.0),
-            4.0 * color,
-            step(depth, shadow_screen_pos_translucent.z)
-        );
-
-        float weight = 1.0;
-
-        color_sum += color * weight;
-        weight_sum += weight;
-#endif
+        color_sum += depth <= shadow_screen_pos_translucent.z
+            ? 4.0 * texelFetch(shadowcolor0, texel, 0).rgb
+            : vec3(1.0);
     }
+    color = color_sum * 0.25;
+#endif
 
-    vec3 color = weight_sum > 0.0 ? color_sum * rcp(weight_sum) : vec3(1.0);
-
-    // exit early if outside shadow
     if (shadow > 4.0 - eps) {
         return color;
-    } else if (shadow < eps) {
-        return vec3(0.0);
     }
 
     // perform remaining iterations
-    for (int i = 4; i < step_count; ++i) {
-        vec2 offset
-            = vogel_disc_sample(i, step_count, dither * tau) * filter_radius;
+    for (int i = 4; i < step_count; ++i, spiral = shadow_spiral_rotation * spiral) {
+        vec2 offset = sqrt(float(i) + 0.5) * spiral;
 
         vec2 uv = shadow_clip_pos.xy + offset;
         uv /= get_distortion_factor(uv);
