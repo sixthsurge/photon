@@ -278,11 +278,12 @@ void main() {
     const bool is_lod = false;
 #else
     vec3 closest = get_closest_fragment(depthtex0, texel);
-    vec3 closest_lod = get_closest_fragment(lod_depth_tex, texel);
-
-    bool is_lod = is_lod_terrain(closest.z, closest_lod.z);
-
-    closest = is_lod ? closest_lod : closest;
+    bool is_lod = false;
+    if (closest.z >= 1.0) {
+        vec3 closest_lod = get_closest_fragment(lod_depth_tex, texel);
+        is_lod = is_lod_terrain(closest.z, closest_lod.z);
+        closest = is_lod ? closest_lod : closest;
+    }
 #endif
 
     vec3 closest_view = screen_to_view_space(closest, false, is_lod);

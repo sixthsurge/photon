@@ -167,23 +167,23 @@ void main() {
     // Get maximum depth from area covered by this fragment
     float depth_max = depth_max_4x4(depthtex1, taau_render_scale);
 
-    vec3 screen_pos = vec3(new_uv, depth_max);
-    vec3 view_pos = screen_to_view_space(screen_pos, false);
-
     // LoD terrain support
+    bool is_lod = false;
+    float surface_depth = depth_max;
 #ifdef LOD_MOD_ACTIVE
-    float depth_lod
-        = depth_max_4x4(lod_depth_tex_shading, lod_depth_tex_scale);
-    bool is_lod = is_lod_terrain(depth_max, depth_lod);
-
-    if (is_lod) {
-        screen_pos = vec3(new_uv, depth_lod);
-        view_pos = screen_to_view_space(screen_pos, false, true);
+    if (depth_max >= 1.0) {
+        float depth_lod
+            = depth_max_4x4(lod_depth_tex_shading, lod_depth_tex_scale);
+        is_lod = is_lod_terrain(depth_max, depth_lod);
+        surface_depth = is_lod ? depth_lod : depth_max;
     }
-#else
-    const bool is_lod = false;
 #endif
 
+    vec3 view_pos = screen_to_view_space(
+        vec3(new_uv, surface_depth),
+        false,
+        is_lod
+    );
     vec3 ray_origin
         = vec3(
               0.0,
@@ -193,7 +193,7 @@ void main() {
         + CLOUDS_SCALE * gbufferModelViewInverse[3].xyz;
     vec3 ray_dir = mat3(gbufferModelViewInverse) * normalize(view_pos);
 
-    float distance_to_terrain = (depth_max == 1.0 && !is_lod)
+    float distance_to_terrain = surface_depth == 1.0
         ? -1.0
         : length(view_pos) * CLOUDS_SCALE;
 

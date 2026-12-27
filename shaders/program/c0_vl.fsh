@@ -39,7 +39,6 @@ uniform sampler2D colortex4; // sky map
 uniform sampler2D colortex8; // cloud shadow map
 
 uniform sampler2D depthtex0;
-uniform sampler2D depthtex1;
 
 #ifndef WORLD_NETHER
 #ifdef SHADOW
@@ -129,32 +128,13 @@ void main() {
         = ivec2(gl_FragCoord.xy * taau_render_scale * rcp(VL_RENDER_SCALE));
 
     float depth0 = texelFetch(depthtex0, view_texel, 0).x;
-    float depth1 = texelFetch(depthtex1, view_texel, 0).x;
-    vec4 gbuffer_data_0 = texelFetch(colortex1, view_texel, 0);
-
+    mat4 projection_matrix_inverse = gbufferProjectionInverse;
 #ifdef LOD_MOD_ACTIVE
-    mat4 projection_matrix, projection_matrix_inverse;
-    bool is_lod;
-    float depth_lod = texelFetch(lod_depth_tex, view_texel, 0).x;
-
     if (depth0 == 1.0) {
-        is_lod = true;
-        depth0 = depth_lod;
-        depth1 = depth_lod;
-        projection_matrix = lod_projection_matrix;
+        depth0 = texelFetch(lod_depth_tex, view_texel, 0).x;
         projection_matrix_inverse = lod_projection_matrix_inverse;
-    } else {
-        is_lod = false;
-        projection_matrix = gbufferProjection;
-        projection_matrix_inverse = gbufferProjectionInverse;
     }
-#else
-#define is_lod false
-#define projection_matrix gbufferProjection
-#define projection_matrix_inverse gbufferProjectionInverse
 #endif
-
-    float skylight = unpack_unorm_2x8(gbuffer_data_0.w).y;
 
     vec3 view_pos = screen_to_view_space(
         projection_matrix_inverse,
@@ -163,10 +143,6 @@ void main() {
     );
     vec3 scene_pos = view_to_scene_space(view_pos);
     vec3 world_pos = scene_pos + cameraPosition;
-
-    vec3 view_back_pos = screen_to_view_space(vec3(uv, depth1), true);
-    vec3 scene_back_pos = view_to_scene_space(view_back_pos);
-    vec3 world_back_pos = scene_back_pos + cameraPosition;
 
     float dither = texelFetch(noisetex, fog_texel & 511, 0).b;
     dither = r1(frameCounter, dither);
@@ -180,6 +156,11 @@ void main() {
     switch (isEyeInWater) {
         case 0:
 #if defined WORLD_OVERWORLD
+            float skylight = 0.0;
+            if (depth0 < 1.0) {
+                float packed_light = texelFetch(colortex1, view_texel, 0).w;
+                skylight = unpack_unorm_2x8(packed_light).y;
+            }
             mat2x3 fog = raymarch_air_fog(
                 world_start_pos,
                 world_end_pos,

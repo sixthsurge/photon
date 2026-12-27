@@ -187,28 +187,29 @@ const bool colortex11MipmapEnabled = true;
 #include "/include/lighting/cloud_shadows.glsl"
 #endif
 
+#ifdef WORLD_OVERWORLD
+vec3 sample_view_atmosphere(vec3 direction, bool is_sky) {
+    return atmosphere_scattering(
+        direction,
+        sun_color,
+        sun_dir,
+        moon_color,
+        moon_dir,
+        is_sky
+    );
+}
+#endif
+
 void main() {
     colortex3_clear = vec4(0.0);
 
     ivec2 texel = ivec2(gl_FragCoord.xy);
 
-    // Sample textures
-
     float depth = texelFetch(combined_depth_tex, texel, 0).x;
-    vec4 gbuffer_data_0 = texelFetch(colortex1, texel, 0);
-#if defined NORMAL_MAPPING || defined SPECULAR_MAPPING
-    vec4 gbuffer_data_1 = texelFetch(colortex2, texel, 0);
-#endif
-    vec4 overlays = texelFetch(colortex3, texel, 0);
-
-    // Check for LoD terrain
 
 #ifdef LOD_MOD_ACTIVE
     float depth_mc = texelFetch(depthtex1, texel, 0).x;
-    float depth_lod = texelFetch(lod_depth_tex_shading, texel, 0).x;
-    bool is_lod = is_lod_terrain(depth_mc, depth_lod);
 #else
-    const bool is_lod = false;
 #define depth_mc depth
 #endif
 
@@ -228,16 +229,12 @@ void main() {
         = normalize(position_scene - gbufferModelViewInverse[3].xyz);
 
 #if defined WORLD_OVERWORLD
-    // Atmosphere
-
-    vec3 atmosphere = atmosphere_scattering(
-        direction_world,
-        sun_color,
-        sun_dir,
-        moon_color,
-        moon_dir,
-        /* use_klein_nishina_phase */ depth == 1.0
-    );
+    // Terrain only needs the atmosphere when it contributes to border fog
+    // or to the color of blocky clouds.
+    vec3 sky_atmosphere = vec3(0.0);
+    if (depth == 1.0) {
+        sky_atmosphere = sample_view_atmosphere(direction_world, true);
+    }
 
     // Read clouds/aurora/crepuscular rays
 
@@ -276,8 +273,13 @@ void main() {
 #endif
 
     float new_alpha = sqr(sqr(blocky_clouds.a));
-    blocky_clouds.rgb
-        += atmosphere * (1.0 - new_alpha) * (blocky_clouds.a - new_alpha);
+    float atmosphere_weight = (1.0 - new_alpha) * (blocky_clouds.a - new_alpha);
+    if (atmosphere_weight > 0.0) {
+        vec3 cloud_atmosphere = depth == 1.0
+            ? sky_atmosphere
+            : sample_view_atmosphere(direction_world, false);
+        blocky_clouds.rgb += cloud_atmosphere * atmosphere_weight;
+    }
     blocky_clouds.a = new_alpha;
 #endif
 #endif
@@ -286,7 +288,7 @@ void main() {
 #if defined WORLD_OVERWORLD
         fragment_color = draw_sky(
             direction_world,
-            atmosphere,
+            sky_atmosphere,
             clouds_and_aurora,
             clouds_apparent_distance
         );
@@ -306,6 +308,17 @@ void main() {
         // Apply purkinje shift
         fragment_color = purkinje_shift(fragment_color, vec2(0.0, 1.0));
     } else { // Terrain
+        vec4 overlays = texelFetch(colortex3, texel, 0);
+
+#ifdef LOD_MOD_ACTIVE
+        float depth_lod = texelFetch(lod_depth_tex_shading, texel, 0).x;
+        bool is_lod = is_lod_terrain(depth_mc, depth_lod);
+#else
+        const bool is_lod = false;
+#endif
+
+        vec4 gbuffer_data_0 = texelFetch(colortex1, texel, 0);
+
         // Sample ambient occlusion a while before using it (latency hiding)
 
         vec2 half_res_pos = gl_FragCoord.xy * (0.5 / taau_render_scale) - 0.5;
@@ -321,10 +334,23 @@ void main() {
         vec4 ambient_10 = texelFetch(colortex6, p10, 0);
         vec4 ambient_01 = texelFetch(colortex6, p01, 0);
         vec4 ambient_11 = texelFetch(colortex6, p11, 0);
-        float ambient_depth_00 = texelFetch(colortex14, i, 0).x;
-        float ambient_depth_10 = texelFetch(colortex14, p10, 0).x;
-        float ambient_depth_01 = texelFetch(colortex14, p01, 0).x;
-        float ambient_depth_11 = texelFetch(colortex14, p11, 0).x;
+        ivec2 ambient_size = textureSize(colortex14, 0);
+        vec4 ambient_depths;
+        if (all(greaterThanEqual(i, ivec2(0)))
+            && all(lessThan(p11, ambient_size))) {
+            vec2 gather_uv = (vec2(i) + 1.0) / vec2(ambient_size);
+            ambient_depths = textureGather(colortex14, gather_uv).wzxy;
+        } else {
+            ivec2 last = ambient_size - 1;
+            ivec2 lo = clamp(i, ivec2(0), last);
+            ivec2 hi = clamp(p11, ivec2(0), last);
+            ambient_depths = vec4(
+                texelFetch(colortex14, lo, 0).x,
+                texelFetch(colortex14, ivec2(hi.x, lo.y), 0).x,
+                texelFetch(colortex14, ivec2(lo.x, hi.y), 0).x,
+                texelFetch(colortex14, hi, 0).x
+            );
+        }
 
         // Unpack gbuffer data
 
@@ -362,6 +388,10 @@ void main() {
 
 #ifdef LOD_MOD_ACTIVE
         if (!is_lod) {
+#endif
+
+#if defined NORMAL_MAPPING || defined SPECULAR_MAPPING
+            vec4 gbuffer_data_1 = texelFetch(colortex2, texel, 0);
 #endif
 
 #ifdef NORMAL_MAPPING
@@ -419,10 +449,10 @@ void main() {
             - lin_z \
         ) \
     )
-        float w00 = depth_weight(ambient_depth_00) * (1.0 - f.x) * (1.0 - f.y);
-        float w10 = depth_weight(ambient_depth_10) * (f.x - f.x * f.y);
-        float w01 = depth_weight(ambient_depth_01) * (f.y - f.x * f.y);
-        float w11 = depth_weight(ambient_depth_11) * (f.x * f.y);
+        float w00 = depth_weight(ambient_depths.x) * (1.0 - f.x) * (1.0 - f.y);
+        float w10 = depth_weight(ambient_depths.y) * (f.x - f.x * f.y);
+        float w01 = depth_weight(ambient_depths.z) * (f.y - f.x * f.y);
+        float w11 = depth_weight(ambient_depths.w) * (f.x * f.y);
 #undef depth_weight
 
         vec4 ambient_upscaled;
@@ -620,30 +650,37 @@ void main() {
         float view_distance = length(position_view);
 
 #ifdef BORDER_FOG
+        float terrain_visibility = border_fog(position_scene, direction_world);
+        if (terrain_visibility < 1.0) {
 #if defined WORLD_OVERWORLD
-        vec3 horizon_dir = normalize(
-            vec3(direction_world.xz, min(direction_world.y, -0.1)).xzy
-        );
-        vec3 horizon_color = texture(colortex4, project_sky(horizon_dir)).rgb;
+            float horizon_factor
+                = linear_step(0.1, 1.0, exp(-75.0 * sqr(sun_dir.y + 0.0496)));
+            horizon_factor = clamp01(horizon_factor + step(0.01, rainStrength));
+            horizon_factor = max(
+                horizon_factor,
+                dampen(linear_step(0.15, 0.05, direction_world.y))
+            );
+            float horizon_weight = sqr(horizon_factor);
 
-        float horizon_factor
-            = linear_step(0.1, 1.0, exp(-75.0 * sqr(sun_dir.y + 0.0496)));
-        horizon_factor = clamp01(horizon_factor + step(0.01, rainStrength));
-        horizon_factor = max(
-            horizon_factor,
-            dampen(linear_step(0.15, 0.05, direction_world.y))
-        );
-
-        vec3 border_fog_color
-            = mix(atmosphere, horizon_color, sqr(horizon_factor))
-            * (1.0 - biome_cave);
+            vec3 border_fog_color = vec3(0.0);
+            if (horizon_weight < 1.0) {
+                border_fog_color = sample_view_atmosphere(direction_world, false)
+                    * (1.0 - horizon_weight);
+            }
+            if (horizon_weight > 0.0) {
+                vec3 horizon_dir = normalize(
+                    vec3(direction_world.xz, min(direction_world.y, -0.1)).xzy
+                );
+                border_fog_color += texture(colortex4, project_sky(horizon_dir)).rgb
+                    * horizon_weight;
+            }
+            border_fog_color *= 1.0 - biome_cave;
 #else
-        vec3 border_fog_color
-            = texture(colortex4, project_sky(direction_world)).rgb;
+            vec3 border_fog_color
+                = texture(colortex4, project_sky(direction_world)).rgb;
 #endif
-
-        float border_fog = border_fog(position_scene, direction_world);
-        fragment_color = mix(border_fog_color, fragment_color, border_fog);
+            fragment_color = mix(border_fog_color, fragment_color, terrain_visibility);
+        }
 #endif
 
         vec4 fog = common_fog(view_distance, false);

@@ -10,6 +10,7 @@
 */
 
 #include "/include/global.glsl"
+#include "/include/utility/binomial_blur.glsl"
 
 #define bloom_tile_scale(i) 0.5 * exp2(-(i))
 #define bloom_tile_offset(i) \
@@ -24,9 +25,6 @@ in vec2 uv;
 uniform sampler2D colortex0;
 
 uniform vec2 view_res;
-
-const float[5] binomial_weights_9
-    = float[5](0.2734375, 0.21875, 0.109375, 0.03125, 0.00390625);
 
 void main() {
     ivec2 texel = ivec2(gl_FragCoord.xy);
@@ -71,16 +69,11 @@ void main() {
 
     // Vertical 9-tap gaussian blur
 
-    bloom_tiles = vec3(0.0);
-    float weight_sum = 0.0;
-
-    for (int i = -4; i <= 4; ++i) {
-        ivec2 pos = texel + ivec2(0, i);
-        float weight = binomial_weights_9[abs(i)]
-            * float(clamp(pos.y, bounds_min.y + 2, bounds_max.y - 2) == pos.y);
-        bloom_tiles += texelFetch(colortex0, pos, 0).rgb * weight;
-        weight_sum += weight;
-    }
-
-    bloom_tiles /= weight_sum;
+    bloom_tiles = binomial_blur_9(
+        colortex0,
+        texel,
+        ivec2(0, 1),
+        max(-4, bounds_min.y + 2 - texel.y),
+        min(4, bounds_max.y - 2 - texel.y)
+    );
 }

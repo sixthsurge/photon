@@ -73,15 +73,19 @@ bool raymarch_shadow(
         )
                           .x;
 
-        float z_ray = screen_to_view_space_depth(
-            projection_matrix_inverse,
-            dithered_pos.z
-        );
-        float z_sample
-            = screen_to_view_space_depth(projection_matrix_inverse, depth);
-
-        bool inside = depth != 0.0 && depth < dithered_pos.z
-            && abs(z_tolerance - (z_ray - z_sample)) < z_tolerance;
+        bool inside = false;
+        // An empty texel or a surface behind the ray cannot occlude it.
+        if (depth != 0.0 && depth < dithered_pos.z) {
+            float z_ray = screen_to_view_space_depth(
+                projection_matrix_inverse,
+                dithered_pos.z
+            );
+            float z_sample = screen_to_view_space_depth(
+                projection_matrix_inverse,
+                depth
+            );
+            inside = abs(z_tolerance - (z_ray - z_sample)) < z_tolerance;
+        }
         hit = inside || hit;
 
         if (sss_raymarch) {
@@ -117,6 +121,13 @@ float get_screen_space_shadows(
     bool has_sss,
     inout float sss_depth
 ) {
+    float lightmap_visibility = get_lightmap_light_leak_prevention(skylight);
+    if (lightmap_visibility == 0.0) {
+        // Direct and subsurface sunlight are both blocked at zero skylight.
+        sss_depth = 0.0;
+        return 0.0;
+    }
+
     // Dithering for ray offset
     float dither = texelFetch(noisetex, ivec2(gl_FragCoord.xy) & 511, 0).b;
     dither = r1(frameCounter, dither);
@@ -187,7 +198,7 @@ float get_screen_space_shadows(
     );
 #endif
 
-    return float(!hit) * get_lightmap_light_leak_prevention(skylight);
+    return float(!hit) * lightmap_visibility;
 }
 
 #endif // INCLUDE_LIGHTING_SHADOWS_SSRT_SHADOWS

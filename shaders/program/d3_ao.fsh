@@ -93,12 +93,12 @@ void main() {
     }
 
     float depth = texelFetch(combined_depth_tex, view_texel, 0).x;
+    if (depth == 1.0) {
+        ambient = vec4(1.0, 0.0, 0.0, 0.0);
+        ambient_history_data = vec2(0.0);
+        return;
+    }
 
-#ifndef NORMAL_MAPPING
-    vec4 gbuffer_data = texelFetch(colortex1, view_texel, 0);
-#else
-    vec4 gbuffer_data = texelFetch(colortex2, view_texel, 0);
-#endif
     vec2 dither = vec2(
         texelFetch(noisetex, texel & 511, 0).b,
         texelFetch(noisetex, (texel + 249) & 511, 0).b
@@ -108,8 +108,8 @@ void main() {
 
 #ifdef LOD_MOD_ACTIVE
     float depth_mc = texelFetch(depthtex1, view_texel, 0).x;
-    float depth_lod = texelFetch(lod_depth_tex_shading, view_texel, 0).x;
-    bool is_lod = is_lod_terrain(depth_mc, depth_lod);
+    bool is_lod = depth_mc >= 1.0
+        && texelFetch(lod_depth_tex_shading, view_texel, 0).x < 1.0;
 #else
 #define depth_mc depth
     const bool is_lod = false;
@@ -128,24 +128,16 @@ void main() {
 
     vec3 previous_screen_pos = reproject_scene_space(scene_pos, false, false);
 
-    if (depth == 1.0) {
-        ambient = vec4(1.0, 0.0, 0.0, 0.0);
-        ambient_history_data = vec2(0.0);
-        return;
-    }
-
+    vec3 world_normal;
 #ifdef NORMAL_MAPPING
-    vec3 world_normal = decode_unit_vector(gbuffer_data.xy);
-
-#ifdef LOD_MOD_ACTIVE
-    if (is_lod) {
-        vec4 gbuffer_data_0 = texelFetch(colortex1, view_texel, 0);
-        world_normal = decode_unit_vector(unpack_unorm_2x8(gbuffer_data_0.z));
+    if (!is_lod) {
+        world_normal = decode_unit_vector(texelFetch(colortex2, view_texel, 0).xy);
+    } else
+#endif
+    {
+        float packed_normal = texelFetch(colortex1, view_texel, 0).z;
+        world_normal = decode_unit_vector(unpack_unorm_2x8(packed_normal));
     }
-#endif
-#else
-    vec3 world_normal = decode_unit_vector(unpack_unorm_2x8(gbuffer_data.z));
-#endif
 
     vec3 view_normal = mat3(gbufferModelView) * world_normal;
 
@@ -180,12 +172,12 @@ void main() {
     const float depth_rejection_strength = 16.0;
     const float offcenter_rejection_strength = 0.25;
 
-    vec4 history = max0(
-        catmull_rom_filter_fast(colortex6, previous_screen_pos.xy, 0.65)
-    );
-    vec2 history_data = max0(texture(colortex14, previous_screen_pos.xy).xy);
-
     if (clamp01(previous_screen_pos.xy) == previous_screen_pos.xy) {
+        vec4 history = max0(
+            catmull_rom_filter_fast(colortex6, previous_screen_pos.xy, 0.65)
+        );
+        vec2 history_data = max0(texture(colortex14, previous_screen_pos.xy).xy);
+
         // Unpack history data
         float history_depth = 1.0 - history_data.x;
         float pixel_age = min(history_data.y, max_accumulated_frames);
