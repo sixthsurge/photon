@@ -25,7 +25,6 @@ flat out uint material_mask;
 uniform mat4 gbufferModelView;
 uniform mat4 gbufferModelViewInverse;
 uniform mat4 dhProjection;
-uniform vec3 cameraPosition;
 uniform vec2 taa_offset;
 
 void main() {
@@ -86,11 +85,8 @@ void main() {
             break;
     }
 
-    vec3 camera_offset = fract(cameraPosition);
-
-    vec3 pos = gl_Vertex.xyz;
-    pos = floor(pos + camera_offset + 0.5) - camera_offset;
-    pos = transform(gl_ModelViewMatrix, pos);
+    // DH supplies fractional positions for block models and lowered fluids.
+    vec3 pos = transform(gl_ModelViewMatrix, gl_Vertex.xyz);
 
     scene_pos = transform(gbufferModelViewInverse, pos);
 

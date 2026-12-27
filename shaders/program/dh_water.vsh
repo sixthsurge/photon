@@ -39,7 +39,6 @@ uniform mat4 gbufferProjectionInverse;
 uniform mat4 dhProjection;
 uniform mat4 dhProjectionInverse;
 
-uniform vec3 cameraPosition;
 
 uniform float near;
 uniform float far;
@@ -106,11 +105,8 @@ void main() {
 
     is_water = uint(dhMaterialId == DH_BLOCK_WATER);
 
-    vec3 camera_offset = fract(cameraPosition);
-
-    vec3 pos = gl_Vertex.xyz;
-    pos = floor(pos + camera_offset + 0.5) - camera_offset;
-    pos = transform(gl_ModelViewMatrix, pos);
+    // DH supplies fractional positions for block models and lowered fluids.
+    vec3 pos = transform(gl_ModelViewMatrix, gl_Vertex.xyz);
 
     scene_pos = transform(gbufferModelViewInverse, pos);
 
