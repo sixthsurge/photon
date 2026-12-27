@@ -69,6 +69,10 @@ uniform sampler2D colortex8; // Cloud shadow map
 
 uniform sampler2D depthtex1;
 
+#if defined PROGRAM_GBUFFERS_WATER && defined DISTANT_HORIZONS
+uniform sampler2D colortex1; // DH translucent material
+#endif
+
 #ifdef COLORED_LIGHTS
 uniform sampler3D light_sampler_a;
 uniform sampler3D light_sampler_b;
@@ -358,6 +362,14 @@ vec4 draw_nether_portal(vec3 direction_world, float layer_dist) {
 }
 #endif
 
+#if defined PROGRAM_GBUFFERS_WATER && defined DISTANT_HORIZONS
+#include "/include/misc/dh_fade.glsl"
+#endif
+
+#if defined PROGRAM_GBUFFERS_WATER && defined DISTANT_HORIZONS && defined IRIS_FEATURE_FADE_VARIABLE
+flat in float chunk_fade;
+#endif
+
 void main() {
     vec2 coord = gl_FragCoord.xy * view_pixel_size * rcp(taau_render_scale);
 
@@ -414,6 +426,34 @@ void main() {
 
     bool is_water = material_mask == MATERIAL_WATER;
     bool is_nether_portal = material_mask == MATERIAL_NETHER_PORTAL;
+
+#if defined PROGRAM_GBUFFERS_WATER && defined DISTANT_HORIZONS
+    uint lod_water_fade_bits = 0u;
+    if (is_water) {
+        float chunk_opacity = 1.0;
+#ifdef IRIS_FEATURE_FADE_VARIABLE
+        chunk_opacity = sqrt(chunk_fade);
+#endif
+        float takeover = dh_water_takeover(position_scene, far);
+        float replacement = dh_water_replacement(takeover, chunk_opacity);
+        ivec2 texel = ivec2(gl_FragCoord.xy);
+        float lod_depth = texelFetch(dhDepthTex, texel, 0).x;
+        if (lod_depth < depth1_lod) {
+            float lod_z = screen_to_view_space_depth(dhProjectionInverse, lod_depth);
+            float agreement = 1.0 - smoothstep(4.0, 12.0, abs(lod_z + position_view.z));
+            if (agreement > 0.0) {
+                float packed_material = texelFetch(colortex1, texel, 0).y;
+                uint lod_material = uint(255.0 * unpack_unorm_2x8(packed_material).y);
+                if (lod_material == MATERIAL_WATER) {
+                    float fade = replacement * agreement;
+                    lod_water_fade_bits = 1u + uint(round(
+                        fade * float(dh_water_fade_mask - 1u)
+                    ));
+                }
+            }
+        }
+    }
+#endif
 
     vec2 adjusted_light_levels = light_levels;
 
@@ -722,5 +762,10 @@ void main() {
 #if defined PROGRAM_GBUFFERS_WATER
     refraction_data.xy = split_2x8(normal_tangent.x * 0.5 + 0.5);
     refraction_data.zw = split_2x8(normal_tangent.y * 0.5 + 0.5);
+#ifdef DISTANT_HORIZONS
+    uint low_bits = uint(round(refraction_data.x * 255.0));
+    uint packed_refraction = (low_bits & ~dh_water_fade_mask) | lod_water_fade_bits;
+    refraction_data.x = float(packed_refraction) / 255.0;
+#endif
 #endif
 }

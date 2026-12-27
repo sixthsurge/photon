@@ -153,6 +153,9 @@ uniform mat4 shadowModelViewInverse;
 
 #ifdef LOD_MOD_ACTIVE
 #include "/include/misc/distant_water.glsl"
+#ifdef DISTANT_HORIZONS
+#include "/include/misc/dh_fade.glsl"
+#endif
 #endif
 
 vec3 blend_layers_with_fog(
@@ -230,6 +233,13 @@ void main() {
     bool back_is_lod_terrain = is_lod_terrain(back_depth, back_depth_lod);
 
     bool is_translucent_lod = front_depth_lod != back_depth_lod;
+
+#ifdef DISTANT_HORIZONS
+    // DH water can replace a dithered vanilla water pixel above a vanilla
+    // riverbed. The DH translucent pass already tests against opaque depth.
+    front_is_lod_terrain = front_is_lod_terrain
+        || (is_translucent_lod && front_depth == back_depth);
+#endif
 #else
 #define front_depth_lod front_depth
 #define back_depth_lod back_depth
@@ -275,6 +285,22 @@ void main() {
 
     // Refraction
 
+#ifdef DISTANT_HORIZONS
+    float lod_water_fade = 0.0;
+    bool matching_lod_water = false;
+    if (is_translucent && is_translucent_lod && !front_is_hand) {
+        uint low_bits = uint(round(refraction_data.x * 255.0));
+        uint fade_bits = low_bits & dh_water_fade_mask;
+        matching_lod_water = fade_bits != 0u;
+        if (matching_lod_water) {
+            lod_water_fade = float(fade_bits - 1u) / float(dh_water_fade_mask - 1u);
+        }
+        refraction_data.x = float(low_bits & ~dh_water_fade_mask) / 255.0;
+    }
+#else
+    const float lod_water_fade = 0.0;
+    const bool matching_lod_water = false;
+#endif
     vec2 refracted_uv = uv;
     float layer_dist = abs(view_distance - length(back_position_view));
 
@@ -287,7 +313,8 @@ void main() {
 
         refracted_uv = uv
             + normal_tangent.xy * rcp(max(view_distance, 1.0))
-                * min(layer_dist, 8.0) * (0.1 * REFRACTION_INTENSITY);
+                * min(layer_dist, 8.0) * (0.1 * REFRACTION_INTENSITY)
+                * (1.0 - lod_water_fade);
 
         // Make sure the refracted fragment is behind the fragment position
         float depth_refracted = texture(depthtex1, refracted_uv).x;
@@ -320,10 +347,10 @@ void main() {
 
         const float error_margin = 1.0;
         bool lod_behind_translucent
-            = z_lod > z_mc + error_margin && back_depth == 1.0;
+            = !matching_lod_water && z_lod > z_mc + error_margin && back_depth == 1.0;
 
-        if (front_is_lod_terrain || lod_behind_translucent) {
-            if (lod_behind_translucent) {
+        if (front_is_lod_terrain || lod_behind_translucent || lod_water_fade > 0.0) {
+            if (lod_behind_translucent || lod_water_fade > 0.0) {
                 lod_position_screen = vec3(uv, front_depth_lod);
                 lod_position_view = screen_to_view_space(
                     lod_projection_matrix_inverse,
@@ -385,8 +412,13 @@ void main() {
                 // water_color *= 8.0;
 #endif
 
-                fragment_color
-                    = fragment_color * (1.0 - water_color.a) + water_color.rgb;
+                if (lod_water_fade > 0.0) {
+                    // Blend the two premultiplied surfaces as one layer.
+                    translucent_color = mix(translucent_color, water_color, lod_water_fade);
+                } else {
+                    fragment_color
+                        = fragment_color * (1.0 - water_color.a) + water_color.rgb;
+                }
             }
 
             back_position_world = lod_behind_translucent

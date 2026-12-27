@@ -786,6 +786,7 @@ option.BOX_LINE_WIDTH           = Line Width
 
 option.DH_OVERDRAW_DISTANCE     = Overdraw Distance
 option.DH_OVERDRAW_FADE_LENGTH  = Overdraw Fade Length
+option.DH_OVERDRAW_FADE_LENGTH.comment = Controls the width of the transition to Distant Horizons. Overlapping terrain blends after shading while keeping vanilla depth.
 option.NOISE_ON_DH_TERRAIN      = Noise on DH Terrain
 
 # Photonics

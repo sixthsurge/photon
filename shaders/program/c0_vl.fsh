@@ -130,7 +130,6 @@ void main() {
 
     float depth0 = texelFetch(depthtex0, view_texel, 0).x;
     float depth1 = texelFetch(depthtex1, view_texel, 0).x;
-    vec4 gbuffer_data_0 = texelFetch(colortex1, view_texel, 0);
 
 #ifdef LOD_MOD_ACTIVE
     mat4 projection_matrix, projection_matrix_inverse;
@@ -154,7 +153,21 @@ void main() {
 #define projection_matrix_inverse gbufferProjectionInverse
 #endif
 
-    float skylight = unpack_unorm_2x8(gbuffer_data_0.w).y;
+    float skylight = 0.0;
+    if (depth0 < 1.0) {
+#ifdef DISTANT_HORIZONS
+        float dh_opaque_depth = texelFetch(dhDepthTex1, view_texel, 0).x;
+        bool dh_opaque_gbuffer = dh_opaque_depth < 1.0
+            && dh_opaque_depth == texelFetch(dhDepthTex, view_texel, 0).x
+            && texelFetch(depthtex1, view_texel, 0).x == 1.0;
+        float packed_light = dh_opaque_gbuffer
+            ? texelFetch(colortex16, view_texel, 0).w
+            : texelFetch(colortex1, view_texel, 0).w;
+#else
+        float packed_light = texelFetch(colortex1, view_texel, 0).w;
+#endif
+        skylight = unpack_unorm_2x8(packed_light).y;
+    }
 
     vec3 view_pos = screen_to_view_space(
         projection_matrix_inverse,

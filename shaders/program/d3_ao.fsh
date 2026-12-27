@@ -94,11 +94,6 @@ void main() {
 
     float depth = texelFetch(combined_depth_tex, view_texel, 0).x;
 
-#ifndef NORMAL_MAPPING
-    vec4 gbuffer_data = texelFetch(colortex1, view_texel, 0);
-#else
-    vec4 gbuffer_data = texelFetch(colortex2, view_texel, 0);
-#endif
     vec2 dither = vec2(
         texelFetch(noisetex, texel & 511, 0).b,
         texelFetch(noisetex, (texel + 249) & 511, 0).b
@@ -134,18 +129,21 @@ void main() {
         return;
     }
 
+    vec3 world_normal;
 #ifdef NORMAL_MAPPING
-    vec3 world_normal = decode_unit_vector(gbuffer_data.xy);
-
-#ifdef LOD_MOD_ACTIVE
-    if (is_lod) {
-        vec4 gbuffer_data_0 = texelFetch(colortex1, view_texel, 0);
-        world_normal = decode_unit_vector(unpack_unorm_2x8(gbuffer_data_0.z));
-    }
+    if (!is_lod) {
+        world_normal = decode_unit_vector(texelFetch(colortex2, view_texel, 0).xy);
+    } else
 #endif
+    {
+#ifdef DISTANT_HORIZONS
+        float packed_normal = is_lod ? texelFetch(colortex16, view_texel, 0).z
+                                     : texelFetch(colortex1, view_texel, 0).z;
 #else
-    vec3 world_normal = decode_unit_vector(unpack_unorm_2x8(gbuffer_data.z));
+        float packed_normal = texelFetch(colortex1, view_texel, 0).z;
 #endif
+        world_normal = decode_unit_vector(unpack_unorm_2x8(packed_normal));
+    }
 
     vec3 view_normal = mat3(gbufferModelView) * world_normal;
 

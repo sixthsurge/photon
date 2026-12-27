@@ -11,6 +11,7 @@
 // --------------------
 
 uniform sampler2D colortex15;
+uniform sampler2D colortex16; // DH opaque gbuffer
 
 uniform sampler2D dhDepthTex;
 uniform sampler2D dhDepthTex1;
