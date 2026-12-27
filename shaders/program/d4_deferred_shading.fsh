@@ -165,6 +165,9 @@ const bool colortex11MipmapEnabled = true;
 #include "/include/lighting/shadows/ssrt.glsl"
 #include "/include/lighting/specular_lighting.glsl"
 #include "/include/misc/lod_mod_support.glsl"
+#ifdef DISTANT_HORIZONS
+#include "/include/misc/dh_fade.glsl"
+#endif
 #include "/include/misc/purkinje_shift.glsl"
 #include "/include/sky/sky.glsl"
 #include "/include/surface/edge_highlight.glsl"
@@ -187,6 +190,283 @@ const bool colortex11MipmapEnabled = true;
 #include "/include/lighting/cloud_shadows.glsl"
 #endif
 
+vec3 shade_terrain(
+    ivec2 texel,
+    vec4 gbuffer_data_0,
+    vec3 position_view,
+    vec3 direction_world,
+    float depth,
+#ifdef LOD_MOD_ACTIVE
+    float depth_lod,
+#endif
+    bool is_hand,
+    bool is_lod,
+    vec4 ambient_upscaled,
+    out vec2 light_levels
+) {
+    vec3 position_scene = view_to_scene_space(position_view);
+    vec3 position_world = position_scene + cameraPosition;
+
+    // Unpack gbuffer data
+
+    mat4x2 data = mat4x2(
+        unpack_unorm_2x8(gbuffer_data_0.x),
+        unpack_unorm_2x8(gbuffer_data_0.y),
+        unpack_unorm_2x8(gbuffer_data_0.z),
+        unpack_unorm_2x8(gbuffer_data_0.w)
+    );
+
+    vec3 albedo = vec3(data[0], data[1].x);
+    uint material_mask = uint(255.0 * data[1].y);
+    vec3 flat_normal = decode_unit_vector(data[2]);
+    light_levels = data[3];
+
+    vec4 overlays = is_lod ? vec4(0.0) : texelFetch(colortex3, texel, 0);
+    uint overlay_id = uint(255.0 * overlays.a);
+    albedo = overlay_id == 0u ? albedo + overlays.rgb
+                              : albedo; // enchantment glint
+    albedo = overlay_id == 1u && !is_hand
+        ? 2.0 * albedo * overlays.rgb
+        : albedo; // damage overlay
+
+    // Get material and normal
+
+    Material material = material_from(
+        albedo,
+        material_mask,
+        position_world,
+        flat_normal,
+        light_levels
+    );
+
+    vec3 normal = flat_normal;
+    bool parallax_shadow = false;
+
+#ifdef LOD_MOD_ACTIVE
+    if (!is_lod) {
+#endif
+
+#if defined NORMAL_MAPPING || defined SPECULAR_MAPPING
+        vec4 gbuffer_data_1 = texelFetch(colortex2, texel, 0);
+#endif
+
+#ifdef NORMAL_MAPPING
+        normal = decode_unit_vector(gbuffer_data_1.xy);
+#endif
+
+#ifdef SPECULAR_MAPPING
+        vec4 specular_map = vec4(
+            unpack_unorm_2x8(gbuffer_data_1.z),
+            unpack_unorm_2x8(gbuffer_data_1.w)
+        );
+        decode_specular_map(specular_map, material, parallax_shadow);
+#elif defined NORMAL_MAPPING
+    parallax_shadow = gbuffer_data_1.z >= 0.5;
+#endif
+
+#ifdef LOD_MOD_ACTIVE
+    }
+#endif
+
+    // Rain puddles
+
+#if defined WORLD_OVERWORLD && defined RAIN_PUDDLES
+    if (wetness > eps && biome_may_rain > eps) {
+        bool puddle = get_rain_puddles(
+            position_world,
+            flat_normal,
+            light_levels,
+            material.porosity,
+            material_mask,
+            normal,
+            material.albedo,
+            material.f0,
+            material.roughness,
+            material.ssr_multiplier
+        );
+    }
+#endif
+
+    float ao = ambient_upscaled.x;
+    float ambient_sss = ambient_upscaled.y;
+    vec3 bent_normal;
+    bent_normal.xy = ambient_upscaled.zw * 2.0 - 1.0;
+    bent_normal.z
+        = sqrt(clamp01(1.0 - dot(bent_normal.xy, bent_normal.xy)));
+    bent_normal = mat3(gbufferModelViewInverse) * bent_normal;
+
+    // Sense check bent normal
+    if (dot(bent_normal, normal) < eps) {
+        bent_normal = normal;
+    }
+
+    // No AO/bent normal on hand
+    if (is_hand) {
+        ao = 1.0;
+        bent_normal = normal;
+    }
+
+    // Calculate lighting dot products
+
+    float NoL = dot(normal, light_dir);
+    float NoV = clamp01(dot(normal, -direction_world));
+    float LoV = dot(light_dir, -direction_world);
+    float halfway_norm = inversesqrt(2.0 * LoV + 2.0);
+    float NoH = (NoL + NoV) * halfway_norm;
+    float LoH = LoV * halfway_norm + halfway_norm;
+
+    // Cloud shadows
+
+#if defined WORLD_OVERWORLD && defined CLOUD_SHADOWS
+    float cloud_shadows = get_cloud_shadows(colortex8, position_scene);
+#else
+    const float cloud_shadows = 1.0;
+#endif
+
+    // Shadows
+
+#if defined WORLD_OVERWORLD || defined WORLD_END
+    vec3 shadows = vec3(0.0);
+    float shadow_distance_fade = 1.0;
+    float sss_depth = 0.0;
+
+    if (NoL > 1e-3 || material.sss_amount > 1e-3) {
+        // Calculate near shadows
+        vec3 shadow_near = vec3(0.0);
+        float shadow_distant = 0.0;
+        float sss_depth_near = 0.0;
+        float sss_depth_distant = 0.0;
+
+#ifdef SHADOW
+        shadow_near = get_filtered_shadows(
+            position_scene,
+            flat_normal,
+            light_levels.y,
+            cloud_shadows,
+            material.sss_amount,
+            shadow_distance_fade,
+            sss_depth_near
+        );
+#endif
+
+        // Calculate distant shadows
+        if (shadow_distance_fade >= eps) {
+#ifdef SHADOW_SSRT
+            shadow_distant = get_screen_space_shadows(
+                uv,
+                position_view,
+                depth,
+#ifdef LOD_MOD_ACTIVE
+                depth_lod,
+#endif
+                light_levels.y,
+                material.sss_amount > eps,
+                sss_depth_distant
+            );
+#else
+            shadow_distant = get_lightmap_shadows(light_levels.y);
+#endif
+        }
+
+        shadows = mix(
+            shadow_near,
+            vec3(shadow_distant),
+            clamp01(shadow_distance_fade)
+        );
+
+        sss_depth = mix(
+            sss_depth_near,
+            sss_depth_distant,
+            clamp01(shadow_distance_fade)
+        );
+
+        // Apply parallax shadow
+#if defined POM && defined POM_SHADOW \
+&& (defined SPECULAR_MAPPING || defined NORMAL_MAPPING)
+        shadows *= float(!parallax_shadow);
+#endif
+    }
+#else
+    const vec3 shadows = vec3(1.0);
+    const float shadow_distance_fade = 1.0;
+    const float sss_depth = 0.0;
+#endif
+
+    // Diffuse lighting
+
+    vec3 color = get_diffuse_lighting(
+        material,
+        position_scene,
+        normal,
+        flat_normal,
+        bent_normal,
+        shadows,
+        light_levels,
+        ao,
+        ambient_sss,
+        sss_depth,
+#ifdef CLOUD_SHADOWS
+        cloud_shadows,
+#endif
+#ifdef SHADOW_SSRT
+        0.0,
+#else
+        shadow_distance_fade,
+#endif
+#ifdef PHOTONICS_DIFFUSE
+        is_lod,
+#endif
+        NoL,
+        NoV,
+        NoH,
+        LoV
+    );
+
+    // Specular highlight
+
+#if defined WORLD_OVERWORLD || defined WORLD_END
+    color
+        += get_specular_highlight(material, NoL, NoV, NoH, LoV, LoH)
+        * light_color * shadows * cloud_shadows * ao;
+#endif
+
+    // Specular reflections
+
+#if defined ENVIRONMENT_REFLECTIONS || defined SKY_REFLECTIONS
+    if (material.ssr_multiplier > eps) {
+        mat3 tbn = get_tbn_matrix(normal);
+
+        color += get_specular_reflections(
+            material,
+            tbn,
+            vec3(uv, depth),
+            position_view,
+            position_world,
+            normal,
+            flat_normal,
+            direction_world,
+            direction_world * tbn,
+            light_levels.y,
+            false
+        );
+    }
+#endif
+    // Edge highlight
+
+#ifdef EDGE_HIGHLIGHT
+    color *= 1.0
+        + 0.5
+            * get_edge_highlight(
+                position_scene,
+                flat_normal,
+                depth,
+                material_mask
+            );
+#endif
+
+    return color;
+}
+
 void main() {
     colortex3_clear = vec4(0.0);
 
@@ -195,11 +475,6 @@ void main() {
     // Sample textures
 
     float depth = texelFetch(combined_depth_tex, texel, 0).x;
-    vec4 gbuffer_data_0 = texelFetch(colortex1, texel, 0);
-#if defined NORMAL_MAPPING || defined SPECULAR_MAPPING
-    vec4 gbuffer_data_1 = texelFetch(colortex2, texel, 0);
-#endif
-    vec4 overlays = texelFetch(colortex3, texel, 0);
 
     // Check for LoD terrain
 
@@ -210,6 +485,10 @@ void main() {
 #else
     const bool is_lod = false;
 #define depth_mc depth
+#endif
+
+#ifndef DISTANT_HORIZONS
+    vec4 gbuffer_data_0 = texelFetch(colortex1, texel, 0);
 #endif
 
     // Space conversions
@@ -223,7 +502,6 @@ void main() {
         true
     );
     vec3 position_scene = view_to_scene_space(position_view);
-    vec3 position_world = position_scene + cameraPosition;
     vec3 direction_world
         = normalize(position_scene - gbufferModelViewInverse[3].xyz);
 
@@ -249,7 +527,7 @@ void main() {
 
 #ifdef BLOCKY_CLOUDS
     vec3 world_start_pos = gbufferModelViewInverse[3].xyz + cameraPosition;
-    vec3 world_end_pos = position_world;
+    vec3 world_end_pos = position_scene + cameraPosition;
 
     float dither = texelFetch(noisetex, texel & 511, 0).b;
     dither = r1(frameCounter, dither);
@@ -326,81 +604,6 @@ void main() {
         float ambient_depth_01 = texelFetch(colortex14, p01, 0).x;
         float ambient_depth_11 = texelFetch(colortex14, p11, 0).x;
 
-        // Unpack gbuffer data
-
-        mat4x2 data = mat4x2(
-            unpack_unorm_2x8(gbuffer_data_0.x),
-            unpack_unorm_2x8(gbuffer_data_0.y),
-            unpack_unorm_2x8(gbuffer_data_0.z),
-            unpack_unorm_2x8(gbuffer_data_0.w)
-        );
-
-        vec3 albedo = vec3(data[0], data[1].x);
-        uint material_mask = uint(255.0 * data[1].y);
-        vec3 flat_normal = decode_unit_vector(data[2]);
-        vec2 light_levels = data[3];
-
-        uint overlay_id = uint(255.0 * overlays.a);
-        albedo = overlay_id == 0u ? albedo + overlays.rgb
-                                  : albedo; // enchantment glint
-        albedo = overlay_id == 1u && !is_hand
-            ? 2.0 * albedo * overlays.rgb
-            : albedo; // damage overlay
-
-        // Get material and normal
-
-        Material material = material_from(
-            albedo,
-            material_mask,
-            position_world,
-            flat_normal,
-            light_levels
-        );
-
-        vec3 normal = flat_normal;
-        bool parallax_shadow = false;
-
-#ifdef LOD_MOD_ACTIVE
-        if (!is_lod) {
-#endif
-
-#ifdef NORMAL_MAPPING
-            normal = decode_unit_vector(gbuffer_data_1.xy);
-#endif
-
-#ifdef SPECULAR_MAPPING
-            vec4 specular_map = vec4(
-                unpack_unorm_2x8(gbuffer_data_1.z),
-                unpack_unorm_2x8(gbuffer_data_1.w)
-            );
-            decode_specular_map(specular_map, material, parallax_shadow);
-#elif defined NORMAL_MAPPING
-        parallax_shadow = gbuffer_data_1.z >= 0.5;
-#endif
-
-#ifdef LOD_MOD_ACTIVE
-        }
-#endif
-
-        // Rain puddles
-
-#if defined WORLD_OVERWORLD && defined RAIN_PUDDLES
-        if (wetness > eps && biome_may_rain > eps) {
-            bool puddle = get_rain_puddles(
-                position_world,
-                flat_normal,
-                light_levels,
-                material.porosity,
-                material_mask,
-                normal,
-                material.albedo,
-                material.f0,
-                material.roughness,
-                material.ssr_multiplier
-            );
-        }
-#endif
-
         // Upscale ambient occlusion
 
         float lin_z = screen_to_view_space_depth(
@@ -437,182 +640,56 @@ void main() {
             ambient_upscaled = ambient_00;
         }
 
-        float ao = ambient_upscaled.x;
-        float ambient_sss = ambient_upscaled.y;
-
-        vec3 bent_normal;
-        bent_normal.xy = ambient_upscaled.zw * 2.0 - 1.0;
-        bent_normal.z
-            = sqrt(clamp01(1.0 - dot(bent_normal.xy, bent_normal.xy)));
-        bent_normal = mat3(gbufferModelViewInverse) * bent_normal;
-
-        // Sense check bent normal
-        if (dot(bent_normal, normal) < eps) {
-            bent_normal = normal;
-        }
-
-        // No AO/bent normal on hand
-        if (is_hand) {
-            ao = 1.0;
-            bent_normal = normal;
-        }
-
-        // Calculate lighting dot products
-
-        float NoL = dot(normal, light_dir);
-        float NoV = clamp01(dot(normal, -direction_world));
-        float LoV = dot(light_dir, -direction_world);
-        float halfway_norm = inversesqrt(2.0 * LoV + 2.0);
-        float NoH = (NoL + NoV) * halfway_norm;
-        float LoH = LoV * halfway_norm + halfway_norm;
-
-        // Cloud shadows
-
-#if defined WORLD_OVERWORLD && defined CLOUD_SHADOWS
-        float cloud_shadows = get_cloud_shadows(colortex8, position_scene);
-#else
-        const float cloud_shadows = 1.0;
-#endif
-
-        // Shadows
-
-#if defined WORLD_OVERWORLD || defined WORLD_END
-        vec3 shadows = vec3(0.0);
-        float shadow_distance_fade = 1.0;
-        float sss_depth = 0.0;
-
-        if (NoL > 1e-3 || material.sss_amount > 1e-3) {
-            // Calculate near shadows
-            vec3 shadow_near = vec3(0.0);
-            float shadow_distant = 0.0;
-            float sss_depth_near = 0.0;
-            float sss_depth_distant = 0.0;
-
-#ifdef SHADOW
-            shadow_near = get_filtered_shadows(
-                position_scene,
-                flat_normal,
-                light_levels.y,
-                cloud_shadows,
-                material.sss_amount,
-                shadow_distance_fade,
-                sss_depth_near
-            );
-#endif
-
-            // Calculate distant shadows
-            if (shadow_distance_fade >= eps) {
-#ifdef SHADOW_SSRT
-                shadow_distant = get_screen_space_shadows(
-                    uv,
-                    position_view,
-                    depth,
-#ifdef LOD_MOD_ACTIVE
-                    depth_lod,
-#endif
-                    light_levels.y,
-                    material.sss_amount > eps,
-                    sss_depth_distant
+        vec2 light_levels;
+#ifdef DISTANT_HORIZONS
+        vec3 lod_position_view = position_view;
+        float lod_weight = 0.0;
+        if (!is_lod && !is_hand && depth_lod < 1.0) {
+            // Use scene space for horizontal distance, independent of camera pitch.
+            float distance = length((position_scene - gbufferModelViewInverse[3].xyz).xz);
+            lod_weight = dh_opaque_takeover(distance, far, dhNearPlane);
+            if (lod_weight > 0.0) {
+                lod_position_view = screen_to_view_space(
+                    dhProjectionInverse, vec3(uv, depth_lod), true
                 );
-#else
-                shadow_distant = get_lightmap_shadows(light_levels.y);
-#endif
+                float depth_gap = length(lod_position_view) - length(position_view);
+                // A much deeper LOD can be a valley or cave behind solid terrain.
+                lod_weight *= 1.0 - smoothstep(4.0, 12.0, depth_gap);
+                lod_weight *= 1.0 - smoothstep(8.0, 24.0, -depth_gap);
             }
+        }
 
-            shadows = mix(
-                shadow_near,
-                vec3(shadow_distant),
-                clamp01(shadow_distance_fade)
+        // Preserve the selected scene depth for fog, transparency and later passes.
+        // Shade both surfaces only where each contributes to the final color.
+        fragment_color = vec3(0.0);
+        light_levels = vec2(0.0);
+        for (int layer = 0; layer < 2; ++layer) {
+            float weight = layer == 0 ? 1.0 - lod_weight : lod_weight;
+            if (weight <= 0.0) {
+                continue;
+            }
+            bool use_lod = is_lod || layer == 1;
+            vec3 layer_pos = layer == 0 ? position_view : lod_position_view;
+            float layer_depth = layer == 0 ? depth : view_to_screen_space_depth(
+                combined_projection_matrix, -layer_pos.z
             );
-
-            sss_depth = mix(
-                sss_depth_near,
-                sss_depth_distant,
-                clamp01(shadow_distance_fade)
+            vec4 data = use_lod ? texelFetch(colortex16, texel, 0)
+                                : texelFetch(colortex1, texel, 0);
+            vec2 layer_light_levels;
+            fragment_color += weight * shade_terrain(
+                texel, data, layer_pos, direction_world, layer_depth,
+                depth_lod, is_hand, use_lod, ambient_upscaled, layer_light_levels
             );
-
-            // Apply parallax shadow
-#if defined POM && defined POM_SHADOW \
-    && (defined SPECULAR_MAPPING || defined NORMAL_MAPPING)
-            shadows *= float(!parallax_shadow);
-#endif
+            light_levels += weight * layer_light_levels;
         }
 #else
-        const vec3 shadows = vec3(1.0);
-        const float shadow_distance_fade = 1.0;
-        const float sss_depth = 0.0;
+        fragment_color = shade_terrain(
+            texel, gbuffer_data_0, position_view, direction_world, depth,
+#ifdef VOXY
+            depth_lod,
 #endif
-
-        // Diffuse lighting
-
-        fragment_color = get_diffuse_lighting(
-            material,
-            position_scene,
-            normal,
-            flat_normal,
-            bent_normal,
-            shadows,
-            light_levels,
-            ao,
-            ambient_sss,
-            sss_depth,
-#ifdef CLOUD_SHADOWS
-            cloud_shadows,
-#endif
-#ifdef SHADOW_SSRT
-            0.0,
-#else
-            shadow_distance_fade,
-#endif
-#ifdef PHOTONICS_DIFFUSE
-            is_lod,
-#endif
-            NoL,
-            NoV,
-            NoH,
-            LoV
+            is_hand, is_lod, ambient_upscaled, light_levels
         );
-
-        // Specular highlight
-
-#if defined WORLD_OVERWORLD || defined WORLD_END
-        fragment_color
-            += get_specular_highlight(material, NoL, NoV, NoH, LoV, LoH)
-            * light_color * shadows * cloud_shadows * ao;
-#endif
-
-        // Specular reflections
-
-#if defined ENVIRONMENT_REFLECTIONS || defined SKY_REFLECTIONS
-        if (material.ssr_multiplier > eps) {
-            mat3 tbn = get_tbn_matrix(normal);
-
-            fragment_color += get_specular_reflections(
-                material,
-                tbn,
-                vec3(uv, depth),
-                position_view,
-                position_world,
-                normal,
-                flat_normal,
-                direction_world,
-                direction_world * tbn,
-                light_levels.y,
-                false
-            );
-        }
-#endif
-        // Edge highlight
-
-#ifdef EDGE_HIGHLIGHT
-        fragment_color *= 1.0
-            + 0.5
-                * get_edge_highlight(
-                    position_scene,
-                    flat_normal,
-                    depth,
-                    material_mask
-                );
 #endif
 
         // Apply fog

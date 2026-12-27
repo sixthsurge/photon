@@ -40,7 +40,10 @@ const vec4 colortex3ClearColor = vec4(0.0, 0.0, 0.0, 0.0);
 const vec4 colortex13ClearColor = vec4(0.0, 0.0, 0.0, 0.0);
 const vec4 shadowcolor0ClearColor = vec4(0.0, 0.0, 0.0, 0.0);
 
-#ifdef VOXY 
+#ifdef DISTANT_HORIZONS
+const int colortex16Format = RGBA16; // DH opaque gbuffer
+const bool colortex16Clear = false; // Valid where the DH opaque depth was written
+#elif defined VOXY
 // Ty Cortex for the extra color textures! 
 const int colortex16Format = RGBA16; // Voxy water gbuffer data 
 const bool colortex16Clear = true;

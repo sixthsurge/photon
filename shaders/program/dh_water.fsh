@@ -164,6 +164,8 @@ uniform vec4 entityColor;
 #include "/include/lighting/cloud_shadows.glsl"
 #endif
 
+#include "/include/misc/dh_fade.glsl"
+
 void main() {
     // Clip to TAAU viewport
 
@@ -175,23 +177,19 @@ void main() {
     }
 #endif
 
-    // Overdraw fade
-
-    float dh_fade_start_distance
-        = max0(far - DH_OVERDRAW_DISTANCE - DH_OVERDRAW_FADE_LENGTH);
-    float dh_fade_end_distance = max0(far - DH_OVERDRAW_DISTANCE);
-    float view_distance = length(scene_pos);
-
-    float dither = interleaved_gradient_noise(gl_FragCoord.xy, frameCounter);
-    float fade = smoothstep(
-        dh_fade_start_distance,
-        dh_fade_end_distance,
-        view_distance
-    );
-
-    if (dither > fade) {
+    if (dh_water_overdraw_discard(scene_pos, far, gl_FragCoord.xy, frameCounter)) {
         discard;
-        return;
+    }
+
+    ivec2 texel = ivec2(gl_FragCoord.xy);
+    float back_depth_mc = texelFetch(depthtex0, texel, 0).x;
+
+    // Reject DH translucents hidden by vanilla opaque terrain before writing
+    // color or depth. Water exits before the rest of this pass's shading.
+    if (back_depth_mc < 1.0
+        && screen_to_view_space_depth(gbufferProjectionInverse, back_depth_mc)
+            < screen_to_view_space_depth(dhProjectionInverse, gl_FragCoord.z)) {
+        discard;
     }
 
     // Encode gbuffer data
@@ -209,20 +207,8 @@ void main() {
 
     // Space conversions
 
-    float back_depth_mc = texelFetch(depthtex0, ivec2(gl_FragCoord.xy), 0).x;
-    float back_depth_dh = texelFetch(dhDepthTex1, ivec2(gl_FragCoord.xy), 0).x;
+    float back_depth_dh = texelFetch(dhDepthTex1, texel, 0).x;
     bool back_is_dh_terrain = is_lod_terrain(back_depth_mc, back_depth_dh);
-
-    // Prevent water behind terrain from rendering on top of it
-    float dh_depth_linear
-        = screen_to_view_space_depth(dhProjectionInverse, gl_FragCoord.z);
-    float mc_depth_linear
-        = screen_to_view_space_depth(gbufferProjectionInverse, back_depth_mc);
-
-    if (mc_depth_linear < dh_depth_linear && back_depth_mc != 1.0) {
-        discard;
-        return;
-    }
 
     vec3 world_pos = scene_pos + cameraPosition;
     vec3 world_dir = normalize(scene_pos - gbufferModelViewInverse[3].xyz);

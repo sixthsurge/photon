@@ -27,7 +27,16 @@ float edge_highlight_check(
     // Sample depth and gbuffer data
     ivec2 texel = ivec2(sample_pos.xy * view_res * taau_render_scale);
     float sample_depth = texelFetch(combined_depth_tex, texel, 0).x;
+#ifdef DISTANT_HORIZONS
+    bool is_lod = is_lod_terrain(
+        texelFetch(depthtex1, texel, 0).x,
+        texelFetch(dhDepthTex, texel, 0).x
+    );
+    float sample_data = is_lod ? texelFetch(colortex16, texel, 0).z
+                               : texelFetch(colortex1, texel, 0).z;
+#else
     float sample_data = texelFetch(colortex1, texel, 0).z;
+#endif
 
     // Test for depth discontinuity
     sample_depth = linearize_depth_fast(sample_depth);

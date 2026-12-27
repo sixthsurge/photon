@@ -127,7 +127,14 @@ uniform int currentRenderedItemId;
 #include "/include/weather/fog.glsl"
 #endif
 
+#if defined PROGRAM_GBUFFERS_WATER && defined DISTANT_HORIZONS && defined IRIS_FEATURE_FADE_VARIABLE
+flat out float chunk_fade;
+#endif
+
 void main() {
+#if defined PROGRAM_GBUFFERS_WATER && defined DISTANT_HORIZONS && defined IRIS_FEATURE_FADE_VARIABLE
+    chunk_fade = clamp01(abs(mc_chunkFade));
+#endif
     uv = (gl_TextureMatrix[0] * gl_MultiTexCoord0)
              .xy; // Faster method breaks on Intel for some reason, thanks to
                   // ilux-git for finding this!
